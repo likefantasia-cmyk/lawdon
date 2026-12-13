@@ -56,11 +56,8 @@ def summarize_with_gemini(title: str, content: str, source: str) -> str:
 
         client = genai.Client(api_key=api_key)
         prompt = (
-            f"請用繁體中文將以下來自「{source}」的公告重點整理為 2 到 3 句話，保留關鍵法條、日期或金額：
-
-"
-            f"標題：{title}
-內容：{content[:2000]}"
+            f"請用繁體中文將以下來自「{source}」的公告重點整理為 2 到 3 句話，保留關鍵法條、日期或金額：\n\n"
+            f"標題：{title}\n內容：{content[:2000]}"
         )
         resp = client.models.generate_content(
             model="gemini-2.5-flash",
@@ -123,12 +120,9 @@ def main() -> None:
 
             ai_summary = summarize_with_gemini(title, summary, name)
             msg = (
-                f"📌 【{name}】{title}
-"
-                f"🕒 發布時間：{published or '未標示'}
-"
-                f"📝 重點整理：{ai_summary}
-"
+                f"📌 【{name}】{title}\n"
+                f"🕒 發布時間：{published or '未標示'}\n"
+                f"📝 重點整理：{ai_summary}\n"
                 f"🔗 原文連結：{link}"
             )
             send_discord(msg)
