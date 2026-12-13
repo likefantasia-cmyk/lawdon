@@ -130,6 +130,11 @@ def main() -> None:
             print(f"[NEW] {title}")
             new_count += 1
 
+    if new_count == 0:
+        no_news_msg = "📭 本次巡檢完成：勞動部目前無新消息。"
+        send_discord(no_news_msg)
+        send_telegram(no_news_msg)
+
     save_seen(seen)
     print(f"完成檢查，本次共推播 {new_count} 則新訊息。")
 
