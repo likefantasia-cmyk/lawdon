@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 
 import feedparser
@@ -10,6 +11,8 @@ from bs4 import BeautifulSoup
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.yaml"
 SEEN_PATH = BASE_DIR / "data" / "seen_items.json"
+
+MAX_PUSH_PER_RUN = 5  # 單次最多分析與推播則數，避免被 Discord 限流
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -101,7 +104,7 @@ def analyze_with_gemini(title: str, content: str, source: str) -> str:
             f"完整內文：{content[:5000]}"
         )
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
         )
         result = (resp.text or "").strip()
@@ -122,11 +125,18 @@ def send_discord(message: str) -> None:
     webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook:
         return
-    # 若單則超過 Discord 2000 字上限，自動分段發送
     chunks = [message[i : i + 1850] for i in range(0, len(message), 1850)]
     for chunk in chunks:
-        resp = requests.post(webhook, json={"content": chunk}, timeout=15)
-        resp.raise_for_status()
+        for attempt in range(3):
+            resp = requests.post(webhook, json={"content": chunk}, timeout=15)
+            if resp.status_code == 429:
+                retry_after = float(resp.headers.get("Retry-After", "3"))
+                print(f"[WARN] Discord 限流，等待 {retry_after:.1f} 秒後重試...")
+                time.sleep(retry_after + 0.5)
+                continue
+            resp.raise_for_status()
+            time.sleep(1.5)
+            break
 
 
 def send_telegram(message: str) -> None:
@@ -167,6 +177,9 @@ def main() -> None:
                 continue
 
             seen.add(link)
+            if len(collected) >= MAX_PUSH_PER_RUN:
+                continue
+
             full_text = fetch_full_article(link, rss_summary)
             print(f"[INFO] 抓取「{title[:20]}...」內文共 {len(full_text)} 字")
 
