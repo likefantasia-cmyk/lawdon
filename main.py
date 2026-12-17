@@ -12,7 +12,7 @@ CONFIG_PATH = BASE_DIR / "config.yaml"
 SEEN_PATH = BASE_DIR / "data" / "seen_items.json"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; LawMonitorBot/1.0)"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 }
 
 
@@ -40,41 +40,93 @@ def clean_html(raw_html: str) -> str:
     return BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)
 
 
+def fetch_full_article(url: str, fallback_text: str) -> str:
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for tag in soup(["script", "style", "nav", "header", "footer", "aside", "noscript"]):
+            tag.decompose()
+        main_block = (
+            soup.find("div", class_="content_body")
+            or soup.find("section", class_="cp")
+            or soup.find("div", class_="cp")
+            or soup.find("article")
+            or soup.find("main")
+            or soup.find("body")
+            or soup
+        )
+        text = " ".join(main_block.get_text(" ", strip=True).split())
+        if len(text) > len(fallback_text):
+            return text
+        return fallback_text
+    except Exception as exc:
+        print(f"[WARN] 無法擷取完整內文，改用 RSS 摘要 ({url}): {exc}")
+        return fallback_text
+
+
 def match_keywords(text: str, keywords: list) -> bool:
     if not keywords:
         return True
     return any(kw.lower() in text.lower() for kw in keywords)
 
 
-def summarize_with_gemini(title: str, content: str, source: str) -> str:
+def analyze_with_gemini(title: str, content: str, source: str) -> str:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return content[:200] + ("..." if len(content) > 200 else "")
+        print("[WARN] 未設定 GEMINI_API_KEY，無法進行 AI 分析。")
+        return (
+            "⚠️ **尚未設定 GEMINI_API_KEY，目前僅顯示原文節錄：**\n"
+            + content[:250]
+            + ("..." if len(content) > 250 else "")
+        )
 
     try:
         from google import genai
 
         client = genai.Client(api_key=api_key)
         prompt = (
-            f"請用繁體中文將以下來自「{source}」的公告重點整理為 2 到 3 句話，保留關鍵法條、日期或金額：\n\n"
-            f"標題：{title}\n內容：{content[:2000]}"
+            "你是一位熟悉台灣勞動法規、勞工保險與行政實務的專業分析師。\n"
+            f"請閱讀以下來自「{source}」的公告，產出給實務工作者看的深度分析（使用繁體中文、不要開場白與結語，嚴格依下列格式輸出，總長度控制在 650 字內以適合 Discord 閱讀）：\n\n"
+            "• **重要性評級**：（填 🔴 高 / 🟡 中 / 🟢 低，並用半句話說明理由）\n"
+            "• **一句話結論**：（直接講這則公告最關鍵的變化或目的）\n"
+            "• **內容重點拆解**：（用 2 到 3 點列出具體規定、數字、時程或措施）\n"
+            "• **實務影響分析**：\n"
+            "  - 對勞工／民眾的影響：\n"
+            "  - 對雇主／單位的影響：\n"
+            "• **關鍵法條與期限**：（列出法規名稱、條號、生效日或申請截止日；若原文未提及則寫「原文未明列」）\n"
+            "• **建議動作／觀察點**：（用 1 句話說明後續該留意或準備什麼）\n\n"
+            f"標題：{title}\n"
+            f"完整內文：{content[:5000]}"
         )
         resp = client.models.generate_content(
             model="gemini-2.5-flash",
             contents=prompt,
         )
-        return (resp.text or "").strip()
+        result = (resp.text or "").strip()
+        if not result:
+            raise ValueError("Gemini 回傳空白內容")
+        print(f"[INFO] AI 分析完成：{title[:25]}...")
+        return result
     except Exception as exc:
-        print(f"[WARN] Gemini 摘要失敗，改用原文節錄: {exc}")
-        return content[:200] + ("..." if len(content) > 200 else "")
+        print(f"[WARN] Gemini 分析失敗: {exc}")
+        return (
+            f"⚠️ **AI 分析暫時失敗（{type(exc).__name__}），改附原文節錄：**\n"
+            + content[:250]
+            + ("..." if len(content) > 250 else "")
+        )
 
 
 def send_discord(message: str) -> None:
     webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook:
         return
-    resp = requests.post(webhook, json={"content": message[:1900]}, timeout=15)
-    resp.raise_for_status()
+    # 若單則超過 Discord 2000 字上限，自動分段發送
+    chunks = [message[i : i + 1850] for i in range(0, len(message), 1850)]
+    for chunk in chunks:
+        resp = requests.post(webhook, json={"content": chunk}, timeout=15)
+        resp.raise_for_status()
 
 
 def send_telegram(message: str) -> None:
@@ -95,7 +147,7 @@ def main() -> None:
     config = load_config()
     seen = load_seen()
     keywords = config.get("keywords", [])
-    new_count = 0
+    collected = []
 
     for feed_cfg in config.get("rss_feeds", []):
         name = feed_cfg["name"]
@@ -108,35 +160,42 @@ def main() -> None:
         for entry in parsed.entries:
             link = entry.get("link", "").strip()
             title = entry.get("title", "").strip()
-            summary = clean_html(entry.get("summary", ""))
+            rss_summary = clean_html(entry.get("summary", ""))
             published = entry.get("published", "")
 
             if not link or link in seen:
                 continue
 
             seen.add(link)
-            if not match_keywords(f"{title} {summary}", keywords):
+            full_text = fetch_full_article(link, rss_summary)
+            print(f"[INFO] 抓取「{title[:20]}...」內文共 {len(full_text)} 字")
+
+            if not match_keywords(f"{title} {full_text}", keywords):
                 continue
 
-            ai_summary = summarize_with_gemini(title, summary, name)
-            msg = (
-                f"📌 【{name}】{title}\n"
-                f"🕒 發布時間：{published or '未標示'}\n"
-                f"📝 重點整理：{ai_summary}\n"
-                f"🔗 原文連結：{link}"
+            analysis = analyze_with_gemini(title, full_text, name)
+            collected.append(
+                f"📌 **【{name}】{title}**\n"
+                f"🕒 {published or '未標示'}\n\n"
+                f"{analysis}\n\n"
+                f"🔗 原文：{link}"
             )
-            send_discord(msg)
-            send_telegram(msg)
             print(f"[NEW] {title}")
-            new_count += 1
 
-    if new_count == 0:
+    if not collected:
         no_news_msg = "📭 本次巡檢完成：勞動部目前無新消息。"
         send_discord(no_news_msg)
         send_telegram(no_news_msg)
+    else:
+        header = f"📊 **勞動部最新消息深度分析（本次共 {len(collected)} 則）**"
+        send_discord(header)
+        send_telegram(header)
+        for item_msg in collected:
+            send_discord(item_msg)
+            send_telegram(item_msg)
 
     save_seen(seen)
-    print(f"完成檢查，本次共推播 {new_count} 則新訊息。")
+    print(f"完成檢查，本次共推播 {len(collected)} 則新訊息。")
 
 
 if __name__ == "__main__":
