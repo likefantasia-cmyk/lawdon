@@ -2,6 +2,8 @@ import json
 import os
 import re
 import time
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import feedparser
@@ -12,24 +14,18 @@ from bs4 import BeautifulSoup
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.yaml"
 SEEN_PATH = BASE_DIR / "data" / "seen_items.json"
+DOCS_DATA_PATH = BASE_DIR / "docs" / "data.json"
 
-MAX_PUSH_PER_RUN = 5  # 單次最多分析與推播則數
+MAX_PUSH_PER_RUN = 5
+MAX_HISTORY_ITEMS = 500
+PAGES_URL = "https://likefantasia-cmyk.github.io/lawdon/"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 }
 
-LEVEL_COLORS = {
-    "高": 0xE74C3C,  # 紅
-    "中": 0xF1C40F,  # 黃
-    "低": 0x2ECC71,  # 綠
-}
-
-LEVEL_EMOJI = {
-    "高": "🔴",
-    "中": "🟡",
-    "低": "🟢",
-}
+LEVEL_COLORS = {"高": 0xE74C3C, "中": 0xF1C40F, "低": 0x2ECC71}
+LEVEL_EMOJI = {"高": "🔴", "中": "🟡", "低": "🟢"}
 
 
 def load_config() -> dict:
@@ -37,23 +33,32 @@ def load_config() -> dict:
         return yaml.safe_load(f)
 
 
-def load_seen() -> set:
-    if not SEEN_PATH.exists():
-        return set()
-    with open(SEEN_PATH, "r", encoding="utf-8") as f:
-        return set(json.load(f))
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
-def save_seen(seen: set) -> None:
-    SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(SEEN_PATH, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, ensure_ascii=False, indent=2)
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 def clean_html(raw_html: str) -> str:
     if not raw_html:
         return ""
     return BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)
+
+
+def format_date(published: str) -> str:
+    if not published:
+        return datetime.now().strftime("%Y-%m-%d")
+    try:
+        return parsedate_to_datetime(published).strftime("%Y-%m-%d")
+    except Exception:
+        return published[:16]
 
 
 def fetch_full_article(url: str, fallback_text: str) -> str:
@@ -76,7 +81,7 @@ def fetch_full_article(url: str, fallback_text: str) -> str:
         text = " ".join(main_block.get_text(" ", strip=True).split())
         return text if len(text) > len(fallback_text) else fallback_text
     except Exception as exc:
-        print(f"[WARN] 無法擷取完整內文，改用 RSS 摘要 ({url}): {exc}")
+        print(f"[WARN] 無法擷取完整內文 ({url}): {exc}")
         return fallback_text
 
 
@@ -91,16 +96,14 @@ def analyze_with_gemini(title: str, content: str, source: str) -> dict:
         "level": "中",
         "level_reason": "未進行 AI 分級",
         "summary": content[:120] + ("..." if len(content) > 120 else ""),
-        "key_points": [content[:200] + ("..." if len(content) > 200 else "")],
+        "key_points": [content[:180] + ("..." if len(content) > 180 else "")],
         "worker_impact": "原文未明列",
         "employer_impact": "原文未明列",
         "law_and_deadline": "原文未明列",
         "action": "建議點擊標題查看原文細節。",
     }
-
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        print("[WARN] 未設定 GEMINI_API_KEY，改用原文節錄。")
         return fallback
 
     try:
@@ -109,7 +112,7 @@ def analyze_with_gemini(title: str, content: str, source: str) -> dict:
         client = genai.Client(api_key=api_key)
         prompt = (
             "你是一位熟悉台灣勞動法規、勞工保險與行政實務的專業分析師。\n"
-            f"請閱讀以下來自「{source}」的公告，用繁體中文嚴格輸出一個 JSON 物件（不要多餘文字，不要 markdown 符號）：\n"
+            f"請閱讀以下來自「{source}」的公告，用繁體中文嚴格輸出一個 JSON 物件（不要多餘文字）：\n"
             "{\n"
             '  "level": "高 或 中 或 低",\n'
             '  "level_reason": "10字以內說明原因",\n'
@@ -131,7 +134,7 @@ def analyze_with_gemini(title: str, content: str, source: str) -> dict:
         raw = (resp.text or "").strip()
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL)
         data = json.loads(raw)
-        print(f"[INFO] AI 卡片分析完成：{title[:25]}...")
+        print(f"[INFO] AI 分析完成：{title[:25]}...")
         return {**fallback, **data}
     except Exception as exc:
         print(f"[WARN] Gemini 分析失敗: {exc}")
@@ -151,7 +154,6 @@ def post_discord(payload: dict) -> None:
         resp = requests.post(webhook, json=payload, timeout=15)
         if resp.status_code == 429:
             retry_after = float(resp.headers.get("Retry-After", "3"))
-            print(f"[WARN] Discord 限流，等待 {retry_after:.1f} 秒後重試...")
             time.sleep(retry_after + 0.5)
             continue
         resp.raise_for_status()
@@ -159,25 +161,13 @@ def post_discord(payload: dict) -> None:
         break
 
 
-def send_telegram(message: str) -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not (token and chat_id):
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(
-        url,
-        json={"chat_id": chat_id, "text": message[:4000], "disable_web_page_preview": False},
-        timeout=15,
-    )
-    resp.raise_for_status()
-
-
 def main() -> None:
     config = load_config()
-    seen = load_seen()
+    seen = set(load_json(SEEN_PATH, []))
+    history = load_json(DOCS_DATA_PATH, [])
+    existing_links = {x.get("link") for x in history if isinstance(x, dict)}
     keywords = config.get("keywords", [])
-    items = []
+    new_items = []
 
     for feed_cfg in config.get("rss_feeds", []):
         name = feed_cfg["name"]
@@ -197,83 +187,67 @@ def main() -> None:
                 continue
 
             seen.add(link)
-            if len(items) >= MAX_PUSH_PER_RUN:
+            if len(new_items) >= MAX_PUSH_PER_RUN:
                 continue
 
             full_text = fetch_full_article(link, rss_summary)
-            print(f"[INFO] 抓取「{title[:20]}...」內文共 {len(full_text)} 字")
-
             if not match_keywords(f"{title} {full_text}", keywords):
                 continue
 
             analysis = analyze_with_gemini(title, full_text, name)
-            items.append({
+            record = {
+                "date": format_date(published),
+                "published": published,
                 "source": name,
                 "title": title,
                 "link": link,
-                "published": published,
-                "analysis": analysis,
-            })
+                **analysis,
+            }
+            new_items.append(record)
             print(f"[NEW] {title}")
 
-    if not items:
-        no_news = "📭 本次巡檢完成：勞動部目前無新消息。"
-        post_discord({"content": no_news})
-        send_telegram(no_news)
-    else:
-        # 1. 頂部總覽卡
-        overview_lines = []
-        for idx, it in enumerate(items, 1):
-            a = it["analysis"]
-            lv = a.get("level", "中")
-            emoji = LEVEL_EMOJI.get(lv, "🟡")
-            overview_lines.append(f"**{idx}. {emoji} [{trim(it['title'], 45)}]({it['link']})**\n └ {trim(a.get('summary', ''), 65)}")
+    if new_items:
+        to_prepend = [x for x in new_items if x["link"] not in existing_links]
+        history = (to_prepend + history)[:MAX_HISTORY_ITEMS]
+        save_json(DOCS_DATA_PATH, history)
 
+        overview_lines = [
+            f"**{i}. {LEVEL_EMOJI.get(it['level'], '🟡')} [{trim(it['title'], 42)}]({it['link']})**\n └ {trim(it['summary'], 65)}"
+            for i, it in enumerate(new_items, 1)
+        ]
         summary_embed = {
-            "title": f"📊 勞動部最新消息總覽（共 {len(items)} 則）",
-            "description": "\n\n".join(overview_lines),
+            "title": f"📊 勞動部最新消息總覽（新增 {len(new_items)} 則）",
+            "description": "\n\n".join(overview_lines) + f"\n\n🔎 [點此開啟完整搜尋表格]({PAGES_URL})",
             "color": 0x3498DB,
         }
         post_discord({"embeds": [summary_embed]})
 
-        # 2. 逐則結構化卡片
-        for it in items:
-            a = it["analysis"]
-            lv = a.get("level", "中")
-            emoji = LEVEL_EMOJI.get(lv, "🟡")
-            color = LEVEL_COLORS.get(lv, 0xF1C40F)
-            points = a.get("key_points", [])
+        for it in new_items:
+            lv = it.get("level", "中")
+            points = it.get("key_points", [])
             points_text = "\n".join(f"• {p}" for p in points) if isinstance(points, list) else str(points)
-
             embed = {
                 "title": trim(it["title"], 250),
                 "url": it["link"],
-                "color": color,
-                "description": f"**💡 一句話結論**\n{trim(a.get('summary', ''), 300)}",
+                "color": LEVEL_COLORS.get(lv, 0xF1C40F),
+                "description": f"**💡 一句話結論**\n{trim(it.get('summary', ''), 300)}",
                 "fields": [
                     {"name": "來源", "value": it["source"], "inline": True},
-                    {"name": "重要性", "value": f"{emoji} {lv}（{trim(a.get('level_reason', ''), 40)}）", "inline": True},
+                    {"name": "重要性", "value": f"{LEVEL_EMOJI.get(lv, '🟡')} {lv}（{trim(it.get('level_reason', ''), 40)}）", "inline": True},
                     {"name": "重點拆解", "value": trim(points_text, 900), "inline": False},
-                    {"name": "勞工／民眾影響", "value": trim(a.get("worker_impact", ""), 300), "inline": True},
-                    {"name": "雇主／單位影響", "value": trim(a.get("employer_impact", ""), 300), "inline": True},
-                    {"name": "關鍵法條與期限", "value": trim(a.get("law_and_deadline", ""), 400), "inline": False},
-                    {"name": "建議動作", "value": trim(a.get("action", ""), 300), "inline": False},
+                    {"name": "勞工影響", "value": trim(it.get("worker_impact", ""), 300), "inline": True},
+                    {"name": "雇主影響", "value": trim(it.get("employer_impact", ""), 300), "inline": True},
+                    {"name": "關鍵法條與期限", "value": trim(it.get("law_and_deadline", ""), 400), "inline": False},
+                    {"name": "建議動作", "value": trim(it.get("action", ""), 300), "inline": False},
                 ],
-                "footer": {"text": f"發布時間：{it['published']}"},
+                "footer": {"text": f"發布日期：{it['date']}"},
             }
             post_discord({"embeds": [embed]})
+    else:
+        post_discord({"content": f"📭 本次巡檢完成：勞動部目前無新消息。\n🔎 歷史搜尋表格：{PAGES_URL}"})
 
-            tg_msg = (
-                f"{emoji} 【{it['source']}】{it['title']}\n"
-                f"結論：{a.get('summary', '')}\n"
-                f"重點：{points_text}\n"
-                f"法條期限：{a.get('law_and_deadline', '')}\n"
-                f"連結：{it['link']}"
-            )
-            send_telegram(tg_msg)
-
-    save_seen(seen)
-    print(f"完成檢查，本次共推播 {len(items)} 則新訊息。")
+    save_json(SEEN_PATH, sorted(seen))
+    print(f"完成檢查，本次共推播 {len(new_items)} 則新訊息。")
 
 
 if __name__ == "__main__":
