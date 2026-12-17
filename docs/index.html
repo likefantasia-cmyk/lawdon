@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>勞動部最新消息分析表</title>
+  <style>
+    :root { --bg: #f5f7fa; --card: #fff; --text: #1f2937; --muted: #6b7280; --border: #e5e7eb; --accent: #2563eb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif; background: var(--bg); color: var(--text); }
+    .container { max-width: 1200px; margin: 0 auto; padding: 20px 16px; }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; }
+    .meta { color: var(--muted); font-size: 0.9rem; margin-bottom: 16px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; background: var(--card); padding: 12px; border-radius: 10px; border: 1px solid var(--border); }
+    input[type="search"], select { padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 0.95rem; }
+    input[type="search"] { flex: 1; min-width: 220px; }
+    .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 820px; }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; font-size: 0.92rem; line-height: 1.5; }
+    th { background: #f9fafb; font-weight: 600; white-space: nowrap; position: sticky; top: 0; }
+    tr:hover td { background: #f8fafc; }
+    a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    a:hover { text-decoration: underline; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
+    .lv-high { background: #fee2e2; color: #b91c1c; }
+    .lv-mid { background: #fef3c7; color: #92400e; }
+    .lv-low { background: #dcfce7; color: #166534; }
+    .sub { color: var(--muted); font-size: 0.83rem; margin-top: 4px; }
+    .empty { text-align: center; color: var(--muted); padding: 36px 16px; }
+    ul.pts { margin: 4px 0 0; padding-left: 16px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>📊 勞動部最新消息分析表</h1>
+    <div class="meta" id="meta">資料載入中…</div>
+    <div class="controls">
+      <input type="search" id="q" placeholder="搜尋標題、結論、法條、影響或關鍵字…" />
+      <select id="levelFilter">
+        <option value="">全部重要性</option>
+        <option value="高">🔴 高</option>
+        <option value="中">🟡 中</option>
+        <option value="低">🟢 低</option>
+      </select>
+      <select id="sourceFilter">
+        <option value="">全部來源</option>
+      </select>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>發布日期</th>
+            <th>重要性</th>
+            <th>公告標題與重點</th>
+            <th>實務影響</th>
+            <th>法條／期限與建議</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    let allItems = [];
+    const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const badgeClass = (lv) => lv === "高" ? "lv-high" : lv === "低" ? "lv-low" : "lv-mid";
+    const badgeIcon = (lv) => lv === "高" ? "🔴" : lv === "低" ? "🟢" : "🟡";
+
+    function render() {
+      const q = document.getElementById("q").value.trim().toLowerCase();
+      const lv = document.getElementById("levelFilter").value;
+      const src = document.getElementById("sourceFilter").value;
+      const filtered = allItems.filter((it) => {
+        if (lv && it.level !== lv) return false;
+        if (src && it.source !== src) return false;
+        if (!q) return true;
+        const blob = [it.title, it.summary, (it.key_points || []).join(" "), it.worker_impact, it.employer_impact, it.law_and_deadline, it.action, it.source].join(" ").toLowerCase();
+        return blob.includes(q);
+      });
+      document.getElementById("meta").textContent = `目前顯示 ${filtered.length} / ${allItems.length} 筆紀錄`;
+      const tbody = document.getElementById("tbody");
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">目前沒有符合條件的資料</td></tr>';
+        return;
+      }
+      tbody.innerHTML = filtered.map((it) => {
+        const pts = (it.key_points || []).map((p) => `<li>${esc(p)}</li>`).join("");
+        return `<tr>
+          <td style="white-space:nowrap">${esc(it.date || it.published)}<div class="sub">${esc(it.source)}</div></td>
+          <td><span class="badge ${badgeClass(it.level)}">${badgeIcon(it.level)} ${esc(it.level)}</span><div class="sub">${esc(it.level_reason)}</div></td>
+          <td><a href="${esc(it.link)}" target="_blank" rel="noopener">${esc(it.title)}</a><div>${esc(it.summary)}</div>${pts ? `<ul class="pts">${pts}</ul>` : ""}</td>
+          <td><b>勞工：</b>${esc(it.worker_impact)}<br><b>雇主：</b>${esc(it.employer_impact)}</td>
+          <td><b>法條期限：</b>${esc(it.law_and_deadline)}<br><b>建議：</b>${esc(it.action)}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    fetch("data.json?v=" + Date.now())
+      .then((r) => r.ok ? r.json() : [])
+      .then((data) => {
+        allItems = Array.isArray(data) ? data : [];
+        const sources = [...new Set(allItems.map((x) => x.source).filter(Boolean))];
+        const sel = document.getElementById("sourceFilter");
+        sources.forEach((s) => { const o = document.createElement("option"); o.value = s; o.textContent = s; sel.appendChild(o); });
+        render();
+      })
+      .catch(() => { document.getElementById("meta").textContent = "尚無資料，請先執行一次 Actions 排程。"; });
+
+    document.getElementById("q").addEventListener("input", render);
+    document.getElementById("levelFilter").addEventListener("change", render);
+    document.getElementById("sourceFilter").addEventListener("change", render);
+  </script>
+</body>
+</html>
